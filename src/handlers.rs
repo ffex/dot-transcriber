@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::note_generator::NoteGeneratorAgent;
+use crate::skills::Skill;
 use crate::transcription;
 use teloxide::{prelude::*, types::Me};
 
@@ -136,7 +137,7 @@ pub async fn audio_handler(bot: Bot, msg: Message, config: Config) -> ResponseRe
 
             // Update status message
             let _ = bot
-                .edit_message_text(msg.chat.id, ack_msg.id, "✅ Trascritto! Genero le note...")
+                .edit_message_text(msg.chat.id, ack_msg.id, "✅ Trascritto! Analizzo il contenuto...")
                 .await;
 
             // Delegate to agent
@@ -146,11 +147,17 @@ pub async fn audio_handler(bot: Bot, msg: Message, config: Config) -> ResponseRe
                     // Delete status message
                     let _ = bot.delete_message(msg.chat.id, ack_msg.id).await;
 
-                    // Build response
-                    let mut response = format!(
-                        "🎉 Completato!\n\n📝 {} nota/e generata/e:\n\n",
-                        result.notes.len()
-                    );
+                    // Build response based on detected skill
+                    let mut response = match &result.skill {
+                        Skill::Article => format!(
+                            "🎉 Articolo generato!\n\n📝 {} articolo/i:\n\n",
+                            result.notes.len()
+                        ),
+                        Skill::Notes => format!(
+                            "🎉 Completato!\n\n📝 {} nota/e generata/e:\n\n",
+                            result.notes.len()
+                        ),
+                    };
 
                     for (i, note) in result.notes.iter().enumerate() {
                         response.push_str(&format!("{}. **{}**\n", i + 1, note.title));

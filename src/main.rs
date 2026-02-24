@@ -2,6 +2,7 @@ mod config;
 mod handlers;
 mod note_generator;
 mod ollama;
+mod skills;
 mod tools;
 mod transcription;
 

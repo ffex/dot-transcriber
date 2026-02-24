@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::config::Config;
 use crate::ollama::{ChatRequest, OllamaClient};
+use crate::skills::{detect_skill, Skill};
 use crate::tools::{Corrector, NoteMeta, NoteWriter, NotesReader, Tool};
 
 /// Represents a generated note.
@@ -95,6 +96,7 @@ pub struct AgentResult {
     pub saved_paths: Vec<PathBuf>,
     pub cleaned_transcript: String,
     pub raw_transcript: String,
+    pub skill: Skill,
 }
 
 /// Agent that orchestrates tools to generate notes from voice transcripts.
@@ -155,12 +157,21 @@ impl NoteGeneratorAgent {
             raw_transcript.clone()
         };
 
-        // Step 2: Read existing notes index
-        log::info!("Agent: Step 2 - Reading existing notes index");
+        // Step 2: Detect skill from transcript
+        log::info!("Agent: Step 2 - Detecting skill");
+        let skill_match = detect_skill(&cleaned_transcript);
+        log::info!(
+            "Agent: Step 2 - Detected skill: {:?}, content length: {}",
+            skill_match.skill,
+            skill_match.content.len()
+        );
+
+        // Step 3: Read existing notes index
+        log::info!("Agent: Step 3 - Reading existing notes index");
         let existing_notes = match self.notes_reader.run(self.notes_dir.clone()).await {
             Ok(notes) => {
                 log::info!(
-                    "Agent: Step 2 - Reading existing notes index ({} notes)",
+                    "Agent: Step 3 - Reading existing notes index ({} notes)",
                     notes.len()
                 );
                 notes
@@ -171,25 +182,39 @@ impl NoteGeneratorAgent {
             }
         };
 
-        // Step 3: Generate notes with LLM (context-aware)
-        log::info!("Agent: Step 3 - Generating notes with LLM");
-        let system_prompt = Self::build_system_prompt(&existing_notes);
-        let user_prompt = Self::build_user_prompt(&cleaned_transcript);
+        // Step 4: Generate notes with LLM (skill-aware)
+        log::info!("Agent: Step 4 - Generating with LLM (skill: {:?})", skill_match.skill);
+        let system_prompt = match &skill_match.skill {
+            Skill::Article => Self::build_article_system_prompt(&existing_notes),
+            Skill::Notes => Self::build_system_prompt(&existing_notes),
+        };
+        let user_prompt = Self::build_user_prompt(&skill_match);
+
+        let temperature = match &skill_match.skill {
+            Skill::Article => 0.8,
+            Skill::Notes => self.generation_temperature,
+        };
 
         let llm_response = self
             .ollama
             .chat(ChatRequest {
                 system_prompt,
                 user_prompt,
-                temperature: self.generation_temperature,
+                temperature,
                 top_p: self.generation_top_p,
                 json_format: true,
             })
             .await
-            .context("Agent: LLM note generation failed")?;
+            .context("Agent: LLM generation failed")?;
 
-        let notes_response: NotesResponse = serde_json::from_str(&llm_response)
+        let json_str = extract_json(&llm_response);
+        let notes_response: NotesResponse = serde_json::from_str(json_str)
             .context("Agent: failed to parse notes JSON from LLM")?;
+
+        let source = match &skill_match.skill {
+            Skill::Article => "voice-article",
+            Skill::Notes => "voice-memo",
+        };
 
         let now = Utc::now();
         let notes: Vec<Note> = notes_response
@@ -200,18 +225,18 @@ impl NoteGeneratorAgent {
                 content: nd.content,
                 tags: nd.tags.iter().map(|t| Note::sanitize_tag(t)).collect(),
                 date: now,
-                source: "voice-memo".to_string(),
+                source: source.to_string(),
                 related_notes: nd.related_notes.unwrap_or_default(),
             })
             .collect();
 
-        log::info!("Agent: Step 3 - Generated {} note(s)", notes.len());
+        log::info!("Agent: Step 4 - Generated {} note(s)", notes.len());
 
-        // Step 3b: Post-process — inject [[links]] for existing note titles and cross-link batch notes
+        // Step 4b: Post-process — inject [[links]] for existing note titles and cross-link batch notes
         let notes = Self::post_process_links(notes, &existing_notes);
 
-        // Step 4: Save notes
-        log::info!("Agent: Step 4 - Saving notes");
+        // Step 5: Save notes
+        log::info!("Agent: Step 5 - Saving notes");
         let saved_paths = self
             .note_writer
             .run((notes.clone(), self.notes_dir.clone()))
@@ -223,6 +248,7 @@ impl NoteGeneratorAgent {
             saved_paths,
             cleaned_transcript,
             raw_transcript,
+            skill: skill_match.skill,
         })
     }
 
@@ -399,12 +425,106 @@ Rispondi SOLO con il JSON, senza testo aggiuntivo prima o dopo."#);
         notes
     }
 
-    /// Build the user prompt from the transcript.
-    fn build_user_prompt(transcript: &str) -> String {
-        format!(
-            "Trascrizione del messaggio vocale:\n\n---\n{}\n---\n\nCrea note strutturate da questa trascrizione.",
-            transcript
-        )
+    /// Build a dedicated system prompt for article writing.
+    fn build_article_system_prompt(existing_notes: &[NoteMeta]) -> String {
+        let mut prompt = String::new();
+
+        if !existing_notes.is_empty() {
+            prompt.push_str("## NOTE ESISTENTI NEL SISTEMA\n\n");
+            prompt.push_str("Queste sono le note già presenti nel vault. Usa questa lista per i link interni e i related_notes.\n\n");
+
+            for note in existing_notes {
+                let stem = note
+                    .filename
+                    .strip_suffix(".md")
+                    .unwrap_or(&note.filename);
+                prompt.push_str(&format!("- **{}** (file: `{}`)", note.title, stem));
+                if !note.date.is_empty() {
+                    prompt.push_str(&format!(" ({})", note.date));
+                }
+                if !note.tags.is_empty() {
+                    prompt.push_str(&format!(" [{}]", note.tags.join(", ")));
+                }
+                prompt.push('\n');
+            }
+
+            prompt.push('\n');
+        }
+
+        prompt.push_str(r#"Sei un writer esperto. Il tuo compito è scrivere un articolo completo e ben strutturato sull'argomento fornito.
+
+L'articolo deve avere:
+1. Un titolo accattivante e descrittivo
+2. Un'introduzione che presenti l'argomento e catturi l'attenzione del lettore
+3. Un corpo centrale suddiviso in sezioni con sottotitoli (##) che approfondiscano i vari aspetti
+4. Una conclusione che riassuma i punti chiave e offra una riflessione finale
+5. Uno stile di scrittura fluido, professionale ma accessibile
+
+Regole:
+- Scrivi in modo approfondito e dettagliato, non superficiale
+- Usa esempi concreti dove possibile
+- Struttura il contenuto con headers (##, ###), elenchi puntati e formattazione Markdown
+- Suggerisci 3-5 tag rilevanti. I tag NON devono contenere spazi (usa il trattino `-`)
+- Se pertinente, inserisci link a note esistenti usando la sintassi `[[nome file]]`
+
+## LINK INTERNI
+
+Se nel contenuto fai riferimento a un concetto che corrisponde a una nota esistente, racchiudilo in `[[nome file]]` usando il NOME FILE dalla lista delle note esistenti (senza .md).
+
+Popola "related_notes" con i NOMI FILE delle note esistenti tematicamente correlate."#);
+
+        prompt.push_str(r#"
+
+Formato di output: JSON valido con array "notes" contenente UN singolo oggetto con campi:
+- "title" (stringa — il titolo dell'articolo)
+- "content" (markdown — il testo completo dell'articolo)
+- "tags" (array di stringhe)
+- "related_notes" (array di stringhe — nomi file di note esistenti correlate)
+
+Rispondi SOLO con il JSON, senza testo aggiuntivo prima o dopo."#);
+
+        prompt
+    }
+
+    /// Build the user prompt based on the detected skill.
+    fn build_user_prompt(skill_match: &crate::skills::SkillMatch) -> String {
+        match &skill_match.skill {
+            Skill::Article => {
+                format!(
+                    "Scrivi un articolo completo sul seguente argomento:\n\n---\n{}\n---",
+                    skill_match.content
+                )
+            }
+            Skill::Notes => {
+                format!(
+                    "Trascrizione del messaggio vocale:\n\n---\n{}\n---\n\nCrea note strutturate da questa trascrizione.",
+                    skill_match.content
+                )
+            }
+        }
+    }
+}
+
+/// Strip markdown code fences from an LLM response and return the JSON slice.
+///
+/// Some models wrap their JSON output in ```json ... ``` even when JSON mode
+/// is enabled. This function returns a &str pointing at the raw JSON content.
+fn extract_json(s: &str) -> &str {
+    let trimmed = s.trim();
+    // Strip opening fence: ```json or ```
+    let inner = if let Some(rest) = trimmed.strip_prefix("```json") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("```") {
+        rest
+    } else {
+        return trimmed;
+    };
+    // Strip the trailing ```
+    let inner = inner.trim_start_matches('\n');
+    if let Some(json) = inner.strip_suffix("```") {
+        json.trim()
+    } else {
+        inner.trim()
     }
 }
 
