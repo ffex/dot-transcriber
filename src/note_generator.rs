@@ -208,8 +208,12 @@ impl NoteGeneratorAgent {
             .context("Agent: LLM generation failed")?;
 
         let json_str = extract_json(&llm_response);
-        let notes_response: NotesResponse = serde_json::from_str(json_str)
-            .context("Agent: failed to parse notes JSON from LLM")?;
+        let notes_response: NotesResponse = parse_notes_response(json_str).map_err(|e| {
+            log::error!("Agent: failed to parse notes JSON from LLM: {}", e);
+            log::error!("Agent: raw LLM response ({} chars):\n{}", llm_response.len(), llm_response);
+            log::error!("Agent: extracted JSON ({} chars):\n{}", json_str.len(), json_str);
+            e
+        })?;
 
         let source = match &skill_match.skill {
             Skill::Article => "voice-article",
@@ -505,11 +509,23 @@ Rispondi SOLO con il JSON, senza testo aggiuntivo prima o dopo."#);
     }
 }
 
+/// Parse a JSON string into a `NotesResponse`, accepting both the standard
+/// `{"notes": [...]}` envelope and a bare single-note object `{...}`.
+fn parse_notes_response(json_str: &str) -> Result<NotesResponse, serde_json::Error> {
+    // Try the expected envelope first.
+    if let Ok(r) = serde_json::from_str::<NotesResponse>(json_str) {
+        return Ok(r);
+    }
+    // Fall back: maybe the LLM returned a bare NoteData object (common for articles).
+    serde_json::from_str::<NoteData>(json_str).map(|nd| NotesResponse { notes: vec![nd] })
+}
+
 /// Strip markdown code fences from an LLM response and return the JSON slice.
 ///
 /// Some models wrap their JSON output in ```json ... ``` even when JSON mode
 /// is enabled. This function returns a &str pointing at the raw JSON content.
 fn extract_json(s: &str) -> &str {
+    log::debug!("{}",s);
     let trimmed = s.trim();
     // Strip opening fence: ```json or ```
     let inner = if let Some(rest) = trimmed.strip_prefix("```json") {
