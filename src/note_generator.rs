@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::config::Config;
 use crate::ollama::{ChatRequest, OllamaClient};
-use crate::skills::{detect_skill, Skill};
+use crate::skills::{detect_skills, Skill};
 use crate::tools::{Corrector, NoteMeta, NoteWriter, NotesReader, Tool};
 
 /// Represents a generated note.
@@ -96,7 +96,7 @@ pub struct AgentResult {
     pub saved_paths: Vec<PathBuf>,
     pub cleaned_transcript: String,
     pub raw_transcript: String,
-    pub skill: Skill,
+    pub skills: Vec<Skill>,
 }
 
 /// Agent that orchestrates tools to generate notes from voice transcripts.
@@ -157,13 +157,13 @@ impl NoteGeneratorAgent {
             raw_transcript.clone()
         };
 
-        // Step 2: Detect skill from transcript
-        log::info!("Agent: Step 2 - Detecting skill");
-        let skill_match = detect_skill(&cleaned_transcript);
+        // Step 2: Detect skills from transcript
+        log::info!("Agent: Step 2 - Detecting skills");
+        let skill_matches = detect_skills(&cleaned_transcript);
         log::info!(
-            "Agent: Step 2 - Detected skill: {:?}, content length: {}",
-            skill_match.skill,
-            skill_match.content.len()
+            "Agent: Step 2 - Detected {} action(s): {:?}",
+            skill_matches.len(),
+            skill_matches.iter().map(|s| &s.skill).collect::<Vec<_>>()
         );
 
         // Step 3: Read existing notes index
@@ -182,62 +182,80 @@ impl NoteGeneratorAgent {
             }
         };
 
-        // Step 4: Generate notes with LLM (skill-aware)
-        log::info!("Agent: Step 4 - Generating with LLM (skill: {:?})", skill_match.skill);
-        let system_prompt = match &skill_match.skill {
-            Skill::Article => Self::build_article_system_prompt(&existing_notes),
-            Skill::Notes => Self::build_system_prompt(&existing_notes),
-        };
-        let user_prompt = Self::build_user_prompt(&skill_match);
+        // Step 4: Generate notes with LLM — one call per detected action
+        let mut all_notes: Vec<Note> = Vec::new();
+        let detected_skills: Vec<Skill> = skill_matches.iter().map(|s| s.skill.clone()).collect();
 
-        let temperature = match &skill_match.skill {
-            Skill::Article => 0.8,
-            Skill::Notes => self.generation_temperature,
-        };
+        for (idx, skill_match) in skill_matches.iter().enumerate() {
+            log::info!(
+                "Agent: Step 4.{} - Generating with LLM (skill: {:?}, content: {} chars)",
+                idx + 1,
+                skill_match.skill,
+                skill_match.content.len()
+            );
 
-        let llm_response = self
-            .ollama
-            .chat(ChatRequest {
-                system_prompt,
-                user_prompt,
-                temperature,
-                top_p: self.generation_top_p,
-                json_format: true,
-            })
-            .await
-            .context("Agent: LLM generation failed")?;
+            let system_prompt = match &skill_match.skill {
+                Skill::Article => Self::build_article_system_prompt(&existing_notes),
+                Skill::Notes => Self::build_system_prompt(&existing_notes),
+            };
+            let user_prompt = Self::build_user_prompt(skill_match);
 
-        let json_str = extract_json(&llm_response);
-        let notes_response: NotesResponse = parse_notes_response(json_str).map_err(|e| {
-            log::error!("Agent: failed to parse notes JSON from LLM: {}", e);
-            log::error!("Agent: raw LLM response ({} chars):\n{}", llm_response.len(), llm_response);
-            log::error!("Agent: extracted JSON ({} chars):\n{}", json_str.len(), json_str);
-            e
-        })?;
+            let temperature = match &skill_match.skill {
+                Skill::Article => 0.8,
+                Skill::Notes => self.generation_temperature,
+            };
 
-        let source = match &skill_match.skill {
-            Skill::Article => "voice-article",
-            Skill::Notes => "voice-memo",
-        };
+            let llm_response = self
+                .ollama
+                .chat(ChatRequest {
+                    system_prompt,
+                    user_prompt,
+                    temperature,
+                    top_p: self.generation_top_p,
+                    json_format: true,
+                })
+                .await
+                .with_context(|| format!("Agent: LLM generation failed for action {}", idx + 1))?;
 
-        let now = Utc::now();
-        let notes: Vec<Note> = notes_response
-            .notes
-            .into_iter()
-            .map(|nd| Note {
-                title: nd.title,
-                content: nd.content,
-                tags: nd.tags.iter().map(|t| Note::sanitize_tag(t)).collect(),
-                date: now,
-                source: source.to_string(),
-                related_notes: nd.related_notes.unwrap_or_default(),
-            })
-            .collect();
+            let json_str = extract_json(&llm_response);
+            let notes_response: NotesResponse = parse_notes_response(json_str).map_err(|e| {
+                log::error!("Agent: failed to parse notes JSON from LLM (action {}): {}", idx + 1, e);
+                log::error!("Agent: raw LLM response ({} chars):\n{}", llm_response.len(), llm_response);
+                log::error!("Agent: extracted JSON ({} chars):\n{}", json_str.len(), json_str);
+                e
+            })?;
 
-        log::info!("Agent: Step 4 - Generated {} note(s)", notes.len());
+            let source = match &skill_match.skill {
+                Skill::Article => "voice-article",
+                Skill::Notes => "voice-memo",
+            };
+
+            let now = Utc::now();
+            let batch_notes: Vec<Note> = notes_response
+                .notes
+                .into_iter()
+                .map(|nd| Note {
+                    title: nd.title,
+                    content: nd.content,
+                    tags: nd.tags.iter().map(|t| Note::sanitize_tag(t)).collect(),
+                    date: now,
+                    source: source.to_string(),
+                    related_notes: nd.related_notes.unwrap_or_default(),
+                })
+                .collect();
+
+            log::info!(
+                "Agent: Step 4.{} - Generated {} note(s)",
+                idx + 1,
+                batch_notes.len()
+            );
+            all_notes.extend(batch_notes);
+        }
+
+        log::info!("Agent: Step 4 - Total notes generated: {}", all_notes.len());
 
         // Step 4b: Post-process — inject [[links]] for existing note titles and cross-link batch notes
-        let notes = Self::post_process_links(notes, &existing_notes);
+        let notes = Self::post_process_links(all_notes, &existing_notes);
 
         // Step 5: Save notes
         log::info!("Agent: Step 5 - Saving notes");
@@ -252,7 +270,7 @@ impl NoteGeneratorAgent {
             saved_paths,
             cleaned_transcript,
             raw_transcript,
-            skill: skill_match.skill,
+            skills: detected_skills,
         })
     }
 

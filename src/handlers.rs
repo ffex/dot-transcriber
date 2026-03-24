@@ -147,17 +147,25 @@ pub async fn audio_handler(bot: Bot, msg: Message, config: Config) -> ResponseRe
                     // Delete status message
                     let _ = bot.delete_message(msg.chat.id, ack_msg.id).await;
 
-                    // Build response based on detected skill
-                    let mut response = match &result.skill {
-                        Skill::Article => format!(
+                    // Build response based on detected skills
+                    let has_article = result.skills.contains(&Skill::Article);
+                    let has_notes = result.skills.contains(&Skill::Notes);
+                    let header = match (has_article, has_notes) {
+                        (true, true) => format!(
+                            "🎉 Completato! {} azione/i eseguite.\n\n📝 {} nota/e generata/e:\n\n",
+                            result.skills.len(),
+                            result.notes.len()
+                        ),
+                        (true, false) => format!(
                             "🎉 Articolo generato!\n\n📝 {} articolo/i:\n\n",
                             result.notes.len()
                         ),
-                        Skill::Notes => format!(
+                        _ => format!(
                             "🎉 Completato!\n\n📝 {} nota/e generata/e:\n\n",
                             result.notes.len()
                         ),
                     };
+                    let mut response = header;
 
                     for (i, note) in result.notes.iter().enumerate() {
                         response.push_str(&format!("{}. **{}**\n", i + 1, note.title));
